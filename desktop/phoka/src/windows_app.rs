@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, channel};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, LPARAM, WPARAM};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, INFINITE, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
@@ -18,6 +18,15 @@ use windows::core::{HSTRING, PCWSTR, w};
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 /// Argument for starting in the tray without a window.
 pub const HIDDEN: &str = "--hidden";
+
+/// Argument for a copy that replaces the running one, so waits for it to end.
+const RESTARTED: &str = "--restarted";
+
+/// Starts a second copy that takes over once this one quits.
+pub fn start_again() -> Result<(), String> {
+    let start = || std::process::Command::new(std::env::current_exe()?).arg(RESTARTED).spawn();
+    start().map(drop).map_err(|e| format!("Could not restart Phoka: {e}"))
+}
 
 pub enum Event {
     Show,
@@ -141,6 +150,16 @@ unsafe impl Send for OnlyCopy {}
 impl OnlyCopy {
     /// None if another copy runs. That one has now been asked to show its window.
     pub fn claim() -> Option<Self> {
+        let tries = if std::env::args().any(|a| a == RESTARTED) { 100 } else { 1 };
+        (0..tries).find_map(|i| {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Self::try_claim()
+        })
+    }
+
+    fn try_claim() -> Option<Self> {
         unsafe {
             let event = CreateEventW(None, false, false, w!(r"Local\Phoka-show"));
             let exists = GetLastError() == ERROR_ALREADY_EXISTS;
@@ -148,6 +167,8 @@ impl OnlyCopy {
             if exists {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = SetEvent(event);
+                // Kept open it would look like a running copy to the next try.
+                let _ = CloseHandle(event);
                 return None;
             }
             Some(Self(event))

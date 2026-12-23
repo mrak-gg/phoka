@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 
 const APK: &[u8] = include_bytes!("../../../android/app/build/outputs/apk/release/app-release.apk");
 /// Keep in step with versionCode in android/app/build.gradle.kts.
-const APK_VERSION: u32 = 4;
+const APK_VERSION: u32 = 5;
 
 pub enum Device {
     /// adb itself is missing.
@@ -34,6 +34,8 @@ fn find() -> Option<PathBuf> {
     dirs.extend(var("PATH").iter().flat_map(|p| std::env::split_paths(p).collect::<Vec<_>>()));
     // winget's shim folder: only on PATH for programs started after the install.
     dirs.extend(var("LOCALAPPDATA").map(|p| p.join("Microsoft/WinGet/Links")));
+    // Where winget puts it when it may not create shims.
+    dirs.extend(var("LOCALAPPDATA").map(|p| p.join("Microsoft/WinGet/Packages/Google.PlatformTools_Microsoft.Winget.Source_8wekyb3d8bbwe/platform-tools")));
     dirs.extend(var("LOCALAPPDATA").map(|p| p.join("Android/Sdk/platform-tools")));
     dirs.extend(var("ANDROID_HOME").map(|p| p.join("platform-tools")));
     dirs.extend(var("HOME").map(|p| p.join("Android/Sdk/platform-tools")));

@@ -49,6 +49,8 @@ class Streamer(
     private var codec: MediaCodec? = null
     private var surface: Surface? = null
     private var chars: CameraCharacteristics? = null
+    /** Set when the lens is only reachable through the logical camera it belongs to. */
+    private var physical: String? = null
     private var bitrate = 0
     private var paused = false
 
@@ -124,15 +126,29 @@ class Streamer(
         session = null; device = null; codec = null; surface = null
     }
 
-    @SuppressLint("MissingPermission") // The service only starts once CAMERA is granted.
     private fun open(key: List<Any>, s: JSONObject) {
         close()
-        val gen = generation
         running = key
         val id = s.getString("camera")
         val c = manager.getCameraCharacteristics(id)
         chars = c
-        startEncoder(s.getInt("width"), s.getInt("height"), s.getInt("fps"), s.getInt("bitrate"), gen)
+        physical = null
+        try {
+            connect(id)
+        } catch (e: Exception) {
+            // Samsung's extra lenses are not cameras of their own, only parts of the main one.
+            val parent = manager.cameraIdList.firstOrNull { it != id && id in manager.getCameraCharacteristics(it).physicalCameraIds } ?: throw e
+            generation++ // the failed attempt also reports through its callback
+            physical = id
+            connect(parent)
+        }
+        startEncoder(s.getInt("width"), s.getInt("height"), s.getInt("fps"), s.getInt("bitrate"), generation)
+        mount = c.get(CameraCharacteristics.SENSOR_ORIENTATION)!! to c.isFront()
+    }
+
+    @SuppressLint("MissingPermission") // The service only starts once CAMERA is granted.
+    private fun connect(id: String) {
+        val gen = generation
         manager.openCamera(id, object : CameraDevice.StateCallback() {
             override fun onOpened(d: CameraDevice) {
                 if (gen != generation) return d.close()
@@ -150,7 +166,6 @@ class Streamer(
                 if (gen == generation) fail(if (error <= ERROR_MAX_CAMERAS_IN_USE) "Camera is in use" else "Camera error $error")
             }
         }, handler)
-        mount = c.get(CameraCharacteristics.SENSOR_ORIENTATION)!! to c.isFront()
     }
 
     private fun startEncoder(w: Int, h: Int, fps: Int, rate: Int, gen: Int) {
@@ -206,7 +221,7 @@ class Streamer(
     private fun startSession(d: CameraDevice, gen: Int) {
         val config = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR,
-            listOf(OutputConfiguration(surface!!)),
+            listOf(OutputConfiguration(surface!!).apply { physical?.let(::setPhysicalCameraId) }),
             handler::post,
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {

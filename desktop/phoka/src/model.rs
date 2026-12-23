@@ -114,6 +114,9 @@ pub struct Settings {
     pub last_address: String,
     pub wifi_code: String,
     pub auto_rotate: bool,
+    /// Phone rotation in degrees, used while auto_rotate is off.
+    // shortcut: front and back lenses need different angles in portrait, lock on the phone if switching lens while locked matters.
+    pub locked_rotation: u32,
     /// Extra clockwise quarter turns.
     pub turns: u8,
     pub flip_h: bool,
@@ -140,6 +143,7 @@ impl Default for Settings {
             last_address: String::new(),
             wifi_code: String::new(),
             auto_rotate: true,
+            locked_rotation: 0,
             turns: 0,
             flip_h: false,
             flip_v: false,
@@ -157,8 +161,8 @@ impl Default for Settings {
 
 impl Settings {
     pub fn orient(&self, phone_rotation: u32) -> Orient {
-        let auto = if self.auto_rotate { (phone_rotation / 90) as u8 } else { 0 };
-        Orient { turns: (auto + self.turns) % 4, flip_h: self.flip_h, flip_v: self.flip_v }
+        let rotation = if self.auto_rotate { phone_rotation } else { self.locked_rotation };
+        Orient { turns: ((rotation / 90 % 4) as u8 + self.turns) % 4, flip_h: self.flip_h, flip_v: self.flip_v }
     }
 
     pub fn tone(&self) -> Tone {
@@ -265,5 +269,15 @@ mod tests {
         let mut s = CameraSettings { camera: "7".into(), zoom: 20.0, fps: 50, ..Default::default() };
         s.fix(&phone);
         assert_eq!((s.camera.as_str(), s.width, s.fps, s.zoom), ("0", 1280, 60, 8.0));
+    }
+
+    #[test]
+    fn locked_rotation_ignores_the_phone() {
+        let mut s = Settings::default();
+        assert_eq!(s.orient(90).turns, 1);
+        (s.auto_rotate, s.locked_rotation) = (false, 90);
+        assert_eq!(s.orient(180).turns, 1);
+        s.turns = 3;
+        assert_eq!(s.orient(0).turns, 0);
     }
 }

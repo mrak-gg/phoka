@@ -8,6 +8,8 @@ use crate::windows_app::{self, Event, Tray};
 use std::cell::{Cell, RefCell};
 #[cfg(windows)]
 use std::rc::Rc;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use eframe::egui::{self, Color32, RichText};
 use phoka_frame::placement;
 use std::sync::{Arc, Mutex};
@@ -51,6 +53,8 @@ pub struct Ui {
     #[cfg(windows)]
     pub quit: Rc<Cell<bool>>,
     #[cfg(windows)]
+    adb_installed: Arc<AtomicBool>,
+    #[cfg(windows)]
     pub size: Rc<Cell<Option<egui::Vec2>>>,
     /// Result of a setup button; None inside while running.
     task: Arc<Mutex<Option<Option<Result<(), String>>>>>,
@@ -75,6 +79,8 @@ impl Ui {
             starts_with_windows: windows_app::starts_with_windows(),
             #[cfg(windows)]
             quit: Default::default(),
+            #[cfg(windows)]
+            adb_installed: Default::default(),
             #[cfg(windows)]
             size: Default::default(),
             tab: Tab::Camera,
@@ -140,7 +146,8 @@ impl Ui {
                 #[cfg(windows)]
                 Fix::InstallAdb => {
                     if ui.add_enabled(!running, egui::Button::new("Install adb from Google (winget)")).clicked() {
-                        self.run_task(ui.ctx(), adb::install_adb);
+                        let done = self.adb_installed.clone();
+                        self.run_task(ui.ctx(), move || adb::install_adb().map(|()| done.store(true, Relaxed)));
                     }
                 }
                 #[cfg(not(windows))]
@@ -150,6 +157,21 @@ impl Ui {
                 Fix::InstallApp(serial) => {
                     if ui.add_enabled(!running, egui::Button::new("Install Phoka on the phone")).clicked() {
                         self.run_task(ui.ctx(), move || adb::install_app(&serial));
+                    }
+                }
+            });
+        }
+        #[cfg(windows)]
+        if self.adb_installed.load(Relaxed) {
+            ui.horizontal(|ui| {
+                ui.label("adb is installed. Restart Phoka to finish.");
+                if ui.button(RichText::new("Restart Phoka").strong()).clicked() {
+                    match windows_app::start_again() {
+                        Ok(()) => {
+                            self.quit.set(true);
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(e) => *self.task.lock().unwrap() = Some(Some(Err(e))),
                     }
                 }
             });
@@ -508,17 +530,21 @@ fn connection_controls(ui: &mut egui::Ui, s: &mut State) -> bool {
     again
 }
 
-fn picture_controls(ui: &mut egui::Ui, s: &mut Settings) {
+fn picture_controls(ui: &mut egui::Ui, s: &mut State) {
+    let phone_rotation = s.phone_status.rotation;
+    let s = &mut s.settings;
     section(ui, "Position", true, |ui| {
-        ui.checkbox(&mut s.auto_rotate, "Follow phone rotation");
+        ui.checkbox(&mut s.flip_h, "Mirror");
+        ui.checkbox(&mut s.flip_v, "Flip upside down");
+        let mut locked = !s.auto_rotate;
+        if ui.checkbox(&mut locked, "Lock rotation").on_hover_text("Keep the picture as it is now when the phone turns.").changed() {
+            s.auto_rotate = !locked;
+            s.locked_rotation = phone_rotation;
+        }
         row(ui, "Rotate", |ui| {
             for turns in 0..4 {
                 ui.selectable_value(&mut s.turns, turns, format!("{}°", turns as u32 * 90));
             }
-        });
-        row(ui, "Mirror", |ui| {
-            ui.checkbox(&mut s.flip_h, "Sideways");
-            ui.checkbox(&mut s.flip_v, "Upside down");
         });
         ui.checkbox(&mut s.fill, "Crop to fill instead of black bars");
         ui.checkbox(&mut s.preview, "Show preview");
@@ -601,7 +627,7 @@ impl eframe::App for Ui {
             egui::ScrollArea::vertical().id_salt(tab as u8).auto_shrink(false).show(ui, |ui| match tab {
                 Tab::Camera => camera_controls(ui, &mut s),
                 Tab::Picture => {
-                    picture_controls(ui, &mut s.settings);
+                    picture_controls(ui, &mut s);
                     colour_controls(ui, &mut s);
                 }
                 Tab::Connection => {

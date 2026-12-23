@@ -9,8 +9,8 @@ android {
         // 37 would add a runtime permission for LAN sockets.
         targetSdk = 36
         // Keep in step with APK_VERSION in desktop/phoka/src/adb.rs.
-        versionCode = 4
-        versionName = "0.4.1"
+        versionCode = 5
+        versionName = "0.4.2"
     }
     signingConfigs {
         create("release") {
