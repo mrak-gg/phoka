@@ -1,0 +1,56 @@
+# Phoka
+
+Use an Android phone (Android 10 or newer) as a webcam on Windows 11 and Linux, controlled entirely from the PC.
+
+- `android/`: Kotlin app. Camera2 into the hardware H.264 encoder, no dependencies.
+- `desktop/phoka`: the Rust app (egui). Connects, decodes, adjusts and feeds the virtual camera.
+- `desktop/vcam`: the Windows camera, a Media Foundation source DLL embedded in `phoka.exe`.
+- `desktop/frame`: pixel code shared by the two.
+
+## Windows 11
+
+1. Run `Phoka-Setup-<version>.exe` from the releases page. It is unsigned, so SmartScreen will ask: **More info**, then **Run anyway**. It also installs the virtual camera.
+2. To update, run the newer setup over it.
+3. Put the APK from the same release on the phone, open it to install, and start Phoka there. (With USB debugging on, Phoka can also install it by cable.)
+4. With both on the same network Phoka finds the phone. Type the code the phone shows, once.
+5. Pick **Phoka Camera** in your video app. It exists while Phoka is running.
+
+Under **Connection** you can start Phoka with Windows. Closing the window keeps it in the tray, where the phone's camera only runs while an app uses it (it takes about two seconds to come back). Quit from the tray icon.
+
+If Phoka stops with an error, the details are in `%APPDATA%\phoka\crash.txt`.
+
+If the picture does not arrive, run `"C:\Program Files\Phoka\phoka-check.exe"` in a terminal while Phoka is open. It reads the camera like a video app would and prints what it gets.
+
+To uninstall, use Windows' **Installed apps**.
+
+## Arch
+
+    sudo pacman -Syu --needed android-tools linux-headers v4l2loopback-dkms
+    echo 'options v4l2loopback card_label=Phoka exclusive_caps=1' | sudo tee /etc/modprobe.d/phoka.conf
+    echo v4l2loopback | sudo tee /etc/modules-load.d/phoka.conf
+    reboot
+
+Then run `dist/phoka`.
+
+## Wi-Fi
+
+Type the code shown in the phone app once, or connect once by USB. The stream is encrypted with that code.
+Phoka must have been opened on the phone since it was last restarted; after that the screen may be off. While streaming over Wi-Fi it keeps the screen on but dark, because Android slows the radio down otherwise.
+
+For the least delay: use the router's 5 or 6 GHz network on the phone, use 60 fps where the phone has it (the camera's own delay halves), connect the PC by Ethernet or 5 GHz if you can, and keep other downloads off that network.
+The header shows the measured delay from camera to PC. If the network stalls, Phoka skips frames and lowers quality instead of falling behind.
+
+## Build
+
+    (cd android && ./gradlew :app:assembleRelease)   # first: the desktop app embeds the APK (dist/phoka.apk is a copy)
+    ./build-windows.sh                               # dist/phoka.exe, dist/phoka-check.exe, dist/Phoka-Setup-<version>.exe
+    (cd desktop && cargo build --release)            # target/release/phoka
+
+Install `nasm` first (`sudo pacman -S nasm`): without it video decoding is much slower. If you built without it, run `cargo clean -p openh264-sys2 --release` and build again. When changing the Android app, raise `versionCode` in `android/app/build.gradle.kts` and `APK_VERSION` in `desktop/phoka/src/adb.rs` together.
+
+## Test
+
+    cd desktop
+    cargo test --release                                            # no hardware needed
+    cargo test --release -- --ignored --nocapture --test-threads=1  # real phone on USB and Wi-Fi
+    cargo test --release phone_delay -- --ignored --nocapture       # delay per second over Wi-Fi
