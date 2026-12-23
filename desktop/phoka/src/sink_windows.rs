@@ -82,6 +82,7 @@ pub fn request_register() {
 pub struct Sink {
     engine: Arc<Engine>,
     camera: Option<IMFVirtualCamera>,
+    viewers: u32,
     pipe: std::result::Result<(), String>,
 }
 
@@ -99,11 +100,16 @@ impl Sink {
             }
             Err(e) => Err(format!("Is Phoka already running? ({})", e.message())),
         };
-        Self { engine, camera: None, pipe }
+        Self { engine, camera: None, viewers: 0, pipe }
     }
 
     pub fn run_once(&mut self) -> std::result::Result<String, String> {
-        std::thread::sleep(Duration::from_millis(500));
+        // Once it runs only the number of viewers can change. Before that, look for the finished installation.
+        if self.camera.is_some() {
+            self.viewers = self.engine.wait_for_viewers(self.viewers);
+        } else {
+            std::thread::sleep(Duration::from_millis(500));
+        }
         self.pipe.clone()?;
         if self.camera.is_none() {
             if !registered() {
@@ -114,7 +120,7 @@ impl Sink {
                 format!("Windows refused the virtual camera: {} ({:#010x})", e.message(), e.code().0)
             })?);
         }
-        Ok(match self.engine.viewers.load(Relaxed) {
+        Ok(match self.viewers {
             0 => "Phoka Camera".into(),
             _ => "Phoka Camera, in use".into(),
         })
@@ -185,6 +191,7 @@ fn serve(engine: Arc<Engine>, first: File) {
                 }
             }
             engine.viewers.fetch_sub(1, Relaxed);
+            engine.notify();
         });
     }
 }

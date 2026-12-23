@@ -36,10 +36,12 @@ Function Launch
   Exec '"$WINDIR\explorer.exe" "$INSTDIR\phoka.exe"'
 FunctionEnd
 
-; The window exists even while Phoka sits in the tray. Settings are saved as they change, so nothing is lost.
+; Phoka holds this event while it runs (OnlyCopy in windows_app.rs); in the tray it has no window to look for.
+; Settings are saved as they change, so nothing is lost.
 !macro CloseRunning
-  FindWindow $0 "Window Class" "Phoka"
-  ${If} $0 <> 0
+  System::Call 'kernel32::OpenEventW(i 0x100000, i 0, w "Local\Phoka-show") p .r0'
+  ${If} $0 P<> 0
+    System::Call 'kernel32::CloseHandle(p r0)'
     MessageBox MB_OKCANCEL|MB_ICONINFORMATION "Phoka is running and will be closed." /SD IDOK IDOK +2
     Abort
     nsExec::Exec 'taskkill /F /IM phoka.exe'

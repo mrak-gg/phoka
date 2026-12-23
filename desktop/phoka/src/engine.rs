@@ -1,11 +1,10 @@
 //! Background work: keep a phone connected, decode its video, hand frames to the virtual camera.
 
 use crate::adb::{self, Device};
+use crate::decoder::Decoder;
 use crate::link::{self, Writer};
 use crate::model::{Phone, PhoneStatus, Settings, Transport};
 use crate::sink::Sink;
-use openh264::decoder::Decoder;
-use openh264::formats::YUVSource;
 use phoka_frame::{I420, fit};
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -43,6 +42,8 @@ pub struct State {
     pub mbps: f32,
     /// Camera capture to finished picture: average and worst over the last second, in ms.
     pub delay: Option<(f32, f32)>,
+    /// What decodes the video, and why if that is not the chosen one.
+    pub decoder: Option<(&'static str, Option<String>)>,
     pub sink: Result<String, String>,
     pub preview: Option<Preview>,
     socket: Option<Writer>,
@@ -59,11 +60,11 @@ pub struct Engine {
     changed: Condvar,
     output: Mutex<Output>,
     fresh: Condvar,
-    /// The window is in the tray.
-    pub hidden: AtomicBool,
+    /// There is only a tray icon.
+    hidden: AtomicBool,
+    window: Mutex<Option<eframe::egui::Context>>,
     /// Apps reading the virtual camera. Only counted on Windows.
     pub viewers: AtomicU32,
-    ctx: eframe::egui::Context,
     epoch: Instant,
 }
 
@@ -83,9 +84,9 @@ impl State {
 }
 
 impl Engine {
-    pub fn start(settings: Settings, ctx: eframe::egui::Context) -> Arc<Self> {
+    pub fn start(settings: Settings, hidden: bool) -> Arc<Self> {
         let engine = Arc::new(Self {
-            output: Mutex::new(Output { seq: 0, frame: Arc::new(I420::black(1920, 1080)), fill: false }),
+            output: Mutex::new(Output { seq: 0, frame: Arc::new(blank()), fill: true }),
             state: Mutex::new(State {
                 settings,
                 enabled: true,
@@ -97,16 +98,17 @@ impl Engine {
                 fps: 0.0,
                 mbps: 0.0,
                 delay: None,
+                decoder: None,
                 sink: Err("Starting".into()),
                 preview: None,
                 socket: None,
             }),
             changed: Condvar::new(),
             fresh: Condvar::new(),
-            hidden: AtomicBool::new(false),
+            hidden: AtomicBool::new(hidden),
+            window: Mutex::new(None),
             viewers: AtomicU32::new(0),
             epoch: Instant::now(),
-            ctx,
         });
         let e = engine.clone();
         std::thread::spawn(move || e.connect_loop());
@@ -119,9 +121,37 @@ impl Engine {
         self.state.lock().unwrap()
     }
 
-    /// Call after editing settings.
+    /// Call after editing settings, without holding the state.
     pub fn notify(&self) {
+        // Whoever checked just before the change is waiting once this lock is free, so nobody misses it.
+        drop(self.state());
         self.changed.notify_all();
+    }
+
+    /// None once the window is gone and only the tray icon is left.
+    pub fn set_window(&self, window: Option<eframe::egui::Context>) {
+        self.hidden.store(window.is_none(), Relaxed);
+        *self.window.lock().unwrap() = window;
+        self.state().preview = None;
+        self.notify();
+    }
+
+    /// Show changed state in the window, or the tray.
+    pub fn repaint(&self) {
+        match &*self.window.lock().unwrap() {
+            Some(window) => window.request_repaint(),
+            #[cfg(windows)]
+            None => crate::windows_app::wake(),
+            #[cfg(not(windows))]
+            None => {}
+        }
+    }
+
+    /// Wait until the number of viewers is not `last`, and return it.
+    #[cfg(windows)]
+    pub fn wait_for_viewers(&self, last: u32) -> u32 {
+        drop(self.changed.wait_while(self.state(), |_| self.viewers.load(Relaxed) == last));
+        self.viewers.load(Relaxed)
     }
 
     /// Drop the current connection and look again with the current settings.
@@ -139,12 +169,13 @@ impl Engine {
     }
 
     fn report(&self, status: impl Into<String>, fix: Option<Fix>) {
+        let status = status.into();
         let mut s = self.state();
-        if s.enabled {
-            (s.status, s.fix) = (status.into(), fix);
+        if s.enabled && (s.status != status || s.fix != fix) {
+            (s.status, s.fix) = (status, fix);
+            drop(s);
+            self.repaint();
         }
-        drop(s);
-        self.ctx.request_repaint();
     }
 
     fn connect_loop(&self) {
@@ -164,9 +195,10 @@ impl Engine {
             } else {
                 launched = None;
             }
+            // Wakes early when something changes. Nothing to look for while resting, so then only that counts.
             let s = self.state();
-            // Wakes early when the user changes something.
-            drop(self.changed.wait_timeout(s, Duration::from_millis(1500)));
+            let rest = if s.enabled && self.wanted() { Duration::from_millis(1500) } else { Duration::from_secs(60) };
+            drop(self.changed.wait_timeout(s, rest));
         }
     }
 
@@ -286,15 +318,14 @@ impl Engine {
             eprintln!("{via} session ended: {result}");
             writer.close();
             let mut s = self.state();
-            (s.via, s.phone, s.socket, s.preview, s.fps, s.mbps, s.delay) = (None, None, None, None, 0.0, 0.0, None);
+            (s.via, s.phone, s.socket, s.preview, s.fps, s.mbps, s.delay, s.decoder) = (None, None, None, None, 0.0, 0.0, None, None);
             s.status = if !s.enabled { "Off".into() } else if self.wanted() { "Connection lost, trying again".into() } else { IDLE.into() };
             drop(s);
             self.notify();
         });
         // Never leave a frozen face on screen.
-        let (w, h) = { let o = self.output.lock().unwrap(); (o.frame.w, o.frame.h) };
-        self.publish(I420::black(w, h), false);
-        self.ctx.request_repaint();
+        self.publish(blank(), true);
+        self.repaint();
         Ok(())
     }
 
@@ -357,7 +388,9 @@ impl Engine {
                         if let Ok(status) = serde_json::from_slice(&message[1..]) {
                             self.state().phone_status = status;
                         }
-                        self.ctx.request_repaint();
+                        if !self.hidden.load(Relaxed) {
+                            self.repaint();
+                        }
                     }
                     link::PING if message.len() == 17 => clocks.lock().unwrap().add(number(&message[1..]), number(&message[9..]), self.clock()),
                     link::VIDEO if message.len() > 10 => {
@@ -373,22 +406,29 @@ impl Engine {
 
     /// Decodes everything, because each frame builds on the last, but only shows the newest of a burst.
     fn decode(&self, incoming: mpsc::Receiver<Vec<u8>>, writer: &Writer, clocks: &Mutex<Clocks>) {
-        let Ok(mut decoder) = Decoder::new() else { return };
+        let mut decoder = Decoder::new(self.state().settings.decoding);
         let mut waiting_for_key = true;
         let (mut frames, mut bytes, mut since) = (0, 0, Instant::now());
         let (mut shown, mut total, mut worst) = (0, 0.0, 0f32);
         let mut last_shown = Instant::now();
         let mut next = incoming.recv().ok();
         while let Some(message) = next {
+            let choice = self.state().settings.decoding;
+            if choice != decoder.choice() {
+                decoder = Decoder::new(choice);
+                waiting_for_key = true;
+                let _ = writer.send(link::KEYFRAME, &[]);
+            }
             let key = message[1] != 0;
             let captured = number(&message[2..]);
             bytes += message.len();
             let mut picture = None;
             if key || !waiting_for_key {
                 waiting_for_key = false;
-                match decoder.decode(&message[10..]) {
-                    Ok(yuv) => picture = yuv.as_ref().map(copy),
-                    Err(_) => {
+                match decoder.decode(&message[10..], captured) {
+                    Ok(p) => picture = p,
+                    Err(e) => {
+                        eprintln!("video decoder: {e}");
                         waiting_for_key = true;
                         let _ = writer.send(link::KEYFRAME, &[]);
                     }
@@ -397,7 +437,7 @@ impl Engine {
             // After decoding, so a slow PC holds the phone back as well.
             let _ = writer.send(link::ACK, &captured.to_be_bytes());
             let queued = incoming.try_recv().ok();
-            if let Some(picture) = picture {
+            if let Some((picture, captured)) = picture {
                 frames += 1;
                 // Even when behind, keep the picture moving.
                 if queued.is_none() || last_shown.elapsed() > Duration::from_millis(50) {
@@ -413,6 +453,7 @@ impl Engine {
             if elapsed >= 1.0 {
                 let mut s = self.state();
                 (s.fps, s.mbps) = (frames as f32 / elapsed, bytes as f32 * 8e-6 / elapsed);
+                s.decoder = Some(decoder.in_use());
                 s.delay = (shown > 0).then(|| (total / shown as f32, worst));
                 (frames, bytes, since) = (0, 0, Instant::now());
                 (shown, total, worst) = (0, 0.0, 0.0);
@@ -440,7 +481,7 @@ impl Engine {
         let frame = self.publish(frame, fill);
         self.state().preview = preview.then_some(Preview { frame, source });
         if preview {
-            self.ctx.request_repaint();
+            self.repaint();
         }
     }
 
@@ -468,10 +509,15 @@ impl Engine {
             if s.sink != result {
                 s.sink = result;
                 drop(s);
-                self.ctx.request_repaint();
+                self.repaint();
             }
         }
     }
+}
+
+/// Shown while there is no video. Small, because every app scales it anyway.
+fn blank() -> I420 {
+    I420::black(640, 360)
 }
 
 fn number(bytes: &[u8]) -> u64 {
@@ -496,40 +542,79 @@ impl Clocks {
     }
 }
 
-fn copy(yuv: &impl YUVSource) -> I420 {
-    let (w, h) = yuv.dimensions();
-    let (w, h) = (w & !1, h & !1);
-    let (sy, su, sv) = yuv.strides();
-    let mut data = Vec::with_capacity(w * h * 3 / 2);
-    for (plane, stride, w, h) in [(yuv.y(), sy, w, h), (yuv.u(), su, w / 2, h / 2), (yuv.v(), sv, w / 2, h / 2)] {
-        for row in plane.chunks(stride).take(h) {
-            data.extend_from_slice(&row[..w]);
+/// Some routers do not pass broadcasts on to phones, so ask each address of the home network by itself.
+/// Returns where the answers arrive.
+fn ask_everyone(from: &[IpAddr]) -> Vec<UdpSocket> {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+        return Vec::new();
+    }
+    *last = Some(Instant::now());
+    let mut sockets = Vec::new();
+    for ip in from {
+        let IpAddr::V4(own) = ip else { continue };
+        if !own.is_private() {
+            continue;
+        }
+        // shortcut: assumes a network of 254 addresses, read the real mask if a larger one turns up.
+        let [a, b, c, _] = own.octets();
+        let all: Vec<u8> = (1..255).collect();
+        // Messages to unused addresses wait in the socket, and one socket holds only about 200.
+        for part in all.chunks(64) {
+            let Ok(socket) = UdpSocket::bind((*ip, 0)) else { continue };
+            if socket.set_nonblocking(true).is_err() {
+                continue;
+            }
+            for d in part {
+                let _ = socket.send_to(b"PHOKA?", (IpAddr::from([a, b, c, *d]), PORT));
+            }
+            sockets.push(socket);
         }
     }
-    I420 { w, h, data }
+    sockets
 }
 
-/// Address and name of phones that answer a broadcast within 600 ms.
+/// Address and name of phones that answer within 600 ms.
 fn discover() -> Vec<(SocketAddr, String)> {
+    /// Who answered last time, for networks where only `ask_everyone` finds them.
+    static KNOWN: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap();
     // A broadcast only leaves through one network, which may be a VPN or virtual machine. On Windows the
     // PC's own name resolves to its address on each network, so ask from all of them.
     let own = std::env::var("COMPUTERNAME").ok().and_then(|name| (name, 0).to_socket_addrs().ok());
-    let from = own.into_iter().flatten().filter(SocketAddr::is_ipv4).map(|a| a.ip());
-    let sockets: Vec<UdpSocket> = std::iter::once(IpAddr::from([0, 0, 0, 0]))
-        .chain(from)
+    let mut from: Vec<IpAddr> = own.into_iter().flatten().filter(SocketAddr::is_ipv4).map(|a| a.ip()).collect();
+    // Connecting a UDP socket sends nothing, it only picks the network that leads to the internet.
+    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0")
+        && socket.connect("192.0.2.1:9").is_ok()
+        && let Ok(own) = socket.local_addr()
+        && !from.contains(&own.ip())
+    {
+        from.push(own.ip());
+    }
+    let mut sockets: Vec<UdpSocket> = std::iter::once(IpAddr::from([0, 0, 0, 0]))
+        .chain(from.iter().copied())
         .filter_map(|ip| {
             let socket = UdpSocket::bind((ip, 0)).ok()?;
             socket.set_broadcast(true).ok()?;
             socket.set_nonblocking(true).ok()?;
             socket.send_to(b"PHOKA?", ("255.255.255.255", PORT)).ok()?;
+            for phone in &*known {
+                let _ = socket.send_to(b"PHOKA?", phone);
+            }
             Some(socket)
         })
         .collect();
     let mut found: Vec<(SocketAddr, String)> = Vec::new();
     let mut buf = [0; 128];
-    let end = Instant::now() + Duration::from_millis(600);
-    while Instant::now() < end {
+    let start = Instant::now();
+    let mut asked_all = false;
+    while start.elapsed() < Duration::from_millis(600) {
         std::thread::sleep(Duration::from_millis(20));
+        if found.is_empty() && !asked_all && start.elapsed() > Duration::from_millis(200) {
+            asked_all = true;
+            sockets.extend(ask_everyone(&from));
+        }
         for socket in &sockets {
             while let Ok((n, from)) = socket.recv_from(&mut buf) {
                 if let Some(name) = buf[..n].strip_prefix(b"PHOKA!")
@@ -540,6 +625,9 @@ fn discover() -> Vec<(SocketAddr, String)> {
             }
         }
     }
+    if !found.is_empty() {
+        *known = found.iter().map(|(a, _)| *a).collect();
+    }
     found
 }
 
@@ -548,6 +636,7 @@ fn discover() -> Vec<(SocketAddr, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Decoding;
     use crate::model::CameraSettings;
 
     /// Frees the phone for the next test, also after a failure.
@@ -640,7 +729,7 @@ mod tests {
             }
         });
         let settings = Settings { transport: Transport::Wifi, wifi_host: "127.0.0.1".into(), wifi_code: "abcd".into(), ..Default::default() };
-        let engine = Session(Engine::start(settings, Default::default()));
+        let engine = Session(Engine::start(settings, false));
         let mut worst = Vec::new();
         wait(&engine, "150 frames", 15, |s| {
             if let Some((mean, w)) = s.delay && worst.last() != Some(&(mean, w)) {
@@ -657,7 +746,7 @@ mod tests {
     /// In the tray the phone is let go, and called back as soon as an app opens the camera.
     #[test]
     fn rests_in_the_tray_until_an_app_watches() {
-        let engine = Engine::start(Settings { transport: Transport::Usb, ..Default::default() }, Default::default());
+        let engine = Engine::start(Settings { transport: Transport::Usb, ..Default::default() }, false);
         assert!(engine.wanted());
         engine.hidden.store(true, Relaxed);
         assert!(!engine.wanted());
@@ -671,7 +760,7 @@ mod tests {
         engine.reconnect();
     }
 
-    /// One minute of delay figures: PHOKA_VIA=wifi (default) or usb. Prints a line per second.
+    /// One minute of delay figures: PHOKA_VIA=wifi (default) or usb, PHOKA_DECODE=auto (default), gpu or cpu. Prints a line per second.
     #[test]
     #[ignore = "needs a phone"]
     fn phone_delay() {
@@ -688,7 +777,12 @@ mod tests {
             (settings.camera.width, settings.camera.height) = (1280, 720);
         }
         settings.camera.camera = std::env::var("PHOKA_CAMERA").unwrap_or_default();
-        let engine = Session(Engine::start(settings, Default::default()));
+        settings.decoding = match std::env::var("PHOKA_DECODE").as_deref() {
+            Ok("cpu") => Decoding::Cpu,
+            Ok("gpu") => Decoding::Gpu,
+            _ => Decoding::Auto,
+        };
+        let engine = Session(Engine::start(settings, false));
         wait(&engine, "connection", 20, |s| s.via.is_some() && s.delay.is_some());
         std::thread::sleep(Duration::from_secs(3));
         let mut all = Vec::new();
@@ -700,13 +794,14 @@ mod tests {
             all.push(mean);
         }
         all.sort_by(f32::total_cmp);
+        println!("  decoder {:?}", engine.state().decoder);
         println!("  median {:.0} ms, slowest second {:.0} ms", all[all.len() / 2], all[all.len() - 1]);
     }
 
     #[test]
     #[ignore = "needs a phone"]
     fn phone_formats() {
-        let engine = Session(Engine::start(Settings { transport: Transport::Usb, ..Default::default() }, Default::default()));
+        let engine = Session(Engine::start(Settings { transport: Transport::Usb, ..Default::default() }, false));
         wait(&engine, "USB connection", 20, |s| s.via == Some("USB"));
         let phone = engine.state().phone.clone().unwrap();
         for cam in &phone.cameras {
@@ -725,7 +820,7 @@ mod tests {
     #[test]
     #[ignore = "needs a phone"]
     fn phone_controls_and_links() {
-        let engine = Session(Engine::start(Settings { transport: Transport::Usb, ..Default::default() }, Default::default()));
+        let engine = Session(Engine::start(Settings { transport: Transport::Usb, ..Default::default() }, false));
         wait(&engine, "USB connection", 20, |s| s.via == Some("USB") && s.preview.is_some());
 
         let mut slow = false;

@@ -25,12 +25,16 @@ To uninstall, use Windows' **Installed apps**.
 
 ## Arch
 
-    sudo pacman -Syu --needed android-tools linux-headers v4l2loopback-dkms
+    sudo pacman -Syu --needed ffmpeg android-tools linux-headers v4l2loopback-dkms
     echo 'options v4l2loopback card_label=Phoka exclusive_caps=1' | sudo tee /etc/modprobe.d/phoka.conf
     echo v4l2loopback | sudo tee /etc/modules-load.d/phoka.conf
     reboot
 
 Then run `dist/phoka`.
+
+## Video decoding
+
+Under **Connection**, **Decode on** picks what unpacks the phone's video. **Auto** uses the graphics card and goes back to the CPU if that fails or adds delay; **In use now** shows the result. On Linux the graphics card needs a VA-API driver (`intel-media-driver` for Intel, `mesa` for AMD).
 
 ## Wi-Fi
 

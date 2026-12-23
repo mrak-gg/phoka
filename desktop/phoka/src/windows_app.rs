@@ -1,14 +1,18 @@
 //! Windows-only comforts: tray icon, start at sign-in, and only one copy running.
 
-use eframe::egui;
+use crate::engine::Engine;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, channel};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, LPARAM, WPARAM};
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
-use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, MB_ICONERROR, MESSAGEBOX_STYLE, MessageBoxW};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, INFINITE, SetEvent, WaitForSingleObject};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ASFW_ANY, AllowSetForegroundWindow, DispatchMessageW, GetMessageW, MB_ICONERROR, MESSAGEBOX_STYLE, MSG, MessageBoxW, PostThreadMessageW, TranslateMessage, WM_NULL,
+};
 use windows::core::{HSTRING, PCWSTR, w};
 
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -24,47 +28,45 @@ pub enum Event {
 pub struct Tray {
     icon: TrayIcon,
     toggle: MenuItem,
-    pub events: Receiver<Event>,
+    engine: Arc<Engine>,
+    events: Receiver<Event>,
     shown: (String, bool),
 }
 
 impl Tray {
-    pub fn new(ctx: &egui::Context, only: Option<OnlyCopy>) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(engine: Arc<Engine>, only: OnlyCopy) -> Result<Self, Box<dyn std::error::Error>> {
+        MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Relaxed);
         let (send, events) = channel();
-        let sender = |ctx: &egui::Context| -> (Sender<Event>, egui::Context) { (send.clone(), ctx.clone()) };
         let show = MenuItem::new("Open Phoka", true, None);
         let toggle = MenuItem::new("Turn off", true, None);
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::with_items(&[&show, &toggle, &quit])?;
         let ids = [show.id().clone(), toggle.id().clone(), quit.id().clone()];
 
-        let (tx, c) = sender(ctx);
-        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
-            let event = match ids.iter().position(|id| *id == e.id) {
+        let (tx, e) = (send.clone(), engine.clone());
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+            let _ = tx.send(match ids.iter().position(|id| *id == event.id) {
                 Some(0) => Event::Show,
                 Some(1) => Event::Toggle,
                 Some(2) => Event::Quit,
                 _ => return,
-            };
-            let _ = tx.send(event);
-            c.request_repaint();
+            });
+            e.repaint();
         })));
-        let (tx, c) = sender(ctx);
-        TrayIconEvent::set_event_handler(Some(move |e| {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+        let (tx, e) = (send.clone(), engine.clone());
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
                 let _ = tx.send(Event::Show);
-                c.request_repaint();
+                e.repaint();
             }
         }));
-        if let Some(only) = only {
-            let (tx, c) = sender(ctx);
-            std::thread::spawn(move || {
-                while only.asked_to_show() {
-                    let _ = tx.send(Event::Show);
-                    c.request_repaint();
-                }
-            });
-        }
+        let e = engine.clone();
+        std::thread::spawn(move || {
+            while only.asked_to_show() {
+                let _ = send.send(Event::Show);
+                e.repaint();
+            }
+        });
         let image = crate::icon();
         let icon = TrayIconBuilder::new()
             .with_tooltip("Phoka")
@@ -72,16 +74,63 @@ impl Tray {
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .build()?;
-        Ok(Self { icon, toggle, events, shown: ("Phoka".into(), true) })
+        Ok(Self { icon, toggle, engine, events, shown: ("Phoka".into(), true) })
     }
 
-    pub fn update(&mut self, status: &str, enabled: bool) {
-        if self.shown.0 != status || self.shown.1 != enabled {
-            let _ = self.icon.set_tooltip(Some(format!("Phoka: {status}").chars().take(120).collect::<String>()));
-            self.toggle.set_text(if enabled { "Turn off" } else { "Turn on" });
-            self.shown = (status.into(), enabled);
+    /// Keeps the icon current and handles its clicks. Returns what is left for the window to do.
+    pub fn update(&mut self) -> Option<Event> {
+        let mut rest = None;
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::Toggle => {
+                    self.engine.state().toggle();
+                    self.engine.reconnect();
+                }
+                other => rest = Some(other),
+            }
+        }
+        let now = {
+            let s = self.engine.state();
+            (s.status.clone(), s.enabled)
+        };
+        if self.shown != now {
+            let _ = self.icon.set_tooltip(Some(format!("Phoka: {}", now.0).chars().take(120).collect::<String>()));
+            self.toggle.set_text(if now.1 { "Turn off" } else { "Turn on" });
+            self.shown = now;
+        }
+        rest
+    }
+
+    /// Runs without any window, so without its memory, until asked to open one (true) or quit (false).
+    pub fn wait(&mut self) -> bool {
+        loop {
+            match self.update() {
+                Some(Event::Quit) => return false,
+                Some(_) => return true,
+                None => {}
+            }
+            let mut message = MSG::default();
+            unsafe {
+                if GetMessageW(&mut message, None, 0, 0).0 <= 0 {
+                    return false;
+                }
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
         }
     }
+}
+
+static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// Makes `Tray::wait` look at the state again.
+pub fn wake() {
+    let _ = unsafe { PostThreadMessageW(MAIN_THREAD.load(Relaxed), WM_NULL, WPARAM(0), LPARAM(0)) };
+}
+
+/// Must come before the first window, and the tray icon has one.
+pub fn sharp_text() {
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
 /// Held by the first copy of the app. Later copies signal it instead of starting.

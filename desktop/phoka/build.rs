@@ -4,6 +4,13 @@ fn main() {
     if std::process::Command::new("nasm").arg("-v").output().is_err() {
         println!("cargo::warning=nasm is missing, so video decoding will be slow. Install it, run `cargo clean -p openh264-sys2`, build again.");
     }
+    // Building happens on Linux for both, so ask for the target.
+    if std::env::var("CARGO_CFG_UNIX").is_ok() {
+        println!("cargo::rerun-if-changed=src/vaapi.c");
+        cc::Build::new().file("src/vaapi.c").compile("phoka_vaapi");
+        println!("cargo::rustc-link-lib=avcodec");
+        println!("cargo::rustc-link-lib=avutil");
+    }
     // Icon and name for Explorer, Task Manager and the startup apps list.
     if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
         println!("cargo::rerun-if-changed=phoka.rc");

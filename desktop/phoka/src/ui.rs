@@ -1,12 +1,15 @@
 use crate::engine::{Engine, Fix, State};
 use crate::link::normalise_code;
-use crate::model::{Camera, Settings, Transport};
+use crate::model::{Camera, Decoding, Settings, Transport};
 use crate::{adb, sink};
 #[cfg(windows)]
-use crate::windows_app::{self, Event, OnlyCopy, Tray};
+use crate::windows_app::{self, Event, Tray};
+#[cfg(windows)]
+use std::cell::{Cell, RefCell};
+#[cfg(windows)]
+use std::rc::Rc;
 use eframe::egui::{self, Color32, RichText};
 use phoka_frame::placement;
-use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
 const ACCENT: Color32 = Color32::from_rgb(242, 184, 75);
@@ -41,18 +44,20 @@ pub struct Ui {
     saved: Settings,
     save_error: Option<String>,
     #[cfg(windows)]
-    tray: Option<Tray>,
+    tray: Rc<RefCell<Option<Tray>>>,
     #[cfg(windows)]
     starts_with_windows: bool,
     /// Quit was chosen, so closing really closes.
     #[cfg(windows)]
-    quitting: bool,
+    pub quit: Rc<Cell<bool>>,
+    #[cfg(windows)]
+    pub size: Rc<Cell<Option<egui::Vec2>>>,
     /// Result of a setup button; None inside while running.
     task: Arc<Mutex<Option<Option<Result<(), String>>>>>,
 }
 
 impl Ui {
-    pub fn new(cc: &eframe::CreationContext, #[cfg(windows)] only: OnlyCopy) -> Self {
+    pub fn new(cc: &eframe::CreationContext, engine: Arc<Engine>, #[cfg(windows)] tray: Rc<RefCell<Option<Tray>>>) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         cc.egui_ctx.global_style_mut(|s| {
             s.spacing.item_spacing = egui::vec2(8.0, 8.0);
@@ -60,29 +65,18 @@ impl Ui {
             s.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.45);
             s.visuals.slider_trailing_fill = true;
         });
-        let settings = Settings::load();
-        let engine = Engine::start(settings.clone(), cc.egui_ctx.clone());
-        #[cfg(windows)]
-        let tray = Tray::new(&cc.egui_ctx, Some(only)).ok();
-        #[cfg(windows)]
-        let starts_with_windows = windows_app::starts_with_windows();
-        #[cfg(windows)]
-        {
-            // Without a tray icon there would be no way back to a hidden window.
-            engine.hidden.store(tray.is_some() && std::env::args().any(|a| a == windows_app::HIDDEN), Relaxed);
-            if starts_with_windows {
-                // phoka.exe may have been moved since.
-                let _ = windows_app::set_start_with_windows(true);
-            }
-        }
+        let settings = engine.state().settings.clone();
+        engine.set_window(Some(cc.egui_ctx.clone()));
         Self {
             engine,
             #[cfg(windows)]
             tray,
             #[cfg(windows)]
-            starts_with_windows,
+            starts_with_windows: windows_app::starts_with_windows(),
             #[cfg(windows)]
-            quitting: false,
+            quit: Default::default(),
+            #[cfg(windows)]
+            size: Default::default(),
             tab: Tab::Camera,
             code: String::new(),
             texture: None,
@@ -483,6 +477,23 @@ fn connection_controls(ui: &mut egui::Ui, s: &mut State) -> bool {
             again |= ui.add(egui::TextEdit::singleline(&mut s.settings.wifi_host).desired_width(150.0).hint_text("found automatically")).lost_focus() && s.via.is_none();
         });
     });
+    section(ui, "Video decoding", true, |ui| {
+        row(ui, "Decode on", |ui| {
+            for (value, label, help) in [
+                (Decoding::Auto, "Auto", "The graphics card, unless it fails or adds delay"),
+                (Decoding::Gpu, "Graphics card", "Uses the least CPU"),
+                (Decoding::Cpu, "CPU", "Works everywhere"),
+            ] {
+                ui.selectable_value(&mut s.settings.decoding, value, label).on_hover_text(help);
+            }
+        });
+        if let Some((name, problem)) = &s.decoder {
+            row(ui, "In use now", |ui| ui.label(*name));
+            if let Some(problem) = problem {
+                ui.label(RichText::new(problem).color(WARN));
+            }
+        }
+    });
     again
 }
 
@@ -505,16 +516,6 @@ fn picture_controls(ui: &mut egui::Ui, s: &mut Settings) {
 
 #[cfg(windows)]
 impl Ui {
-    fn show_window(&self, ctx: &egui::Context, show: bool) {
-        self.engine.hidden.store(!show, Relaxed);
-        self.engine.notify();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(show));
-        if show {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
-    }
-
     fn windows_controls(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
         section(ui, "Windows", true, |ui| {
             let mut on = self.starts_with_windows;
@@ -524,7 +525,7 @@ impl Ui {
                     Err(e) => self.save_error = Some(e),
                 }
             }
-            if self.tray.is_some() {
+            if self.tray.borrow().is_some() {
                 ui.checkbox(&mut s.close_to_tray, "Keep running in the tray when closed");
                 ui.label("In the tray, the phone's camera only runs while an app uses it.");
             }
@@ -533,44 +534,30 @@ impl Ui {
 }
 
 impl eframe::App for Ui {
-    /// Also runs while the window is hidden.
     #[cfg(windows)]
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // eframe shows the window after its first frame, whatever we ask for before.
-        if ctx.cumulative_pass_nr() == 0 && self.engine.hidden.load(Relaxed) {
-            self.show_window(ctx, false);
-        }
-        let events: Vec<Event> = self.tray.iter().flat_map(|t| t.events.try_iter()).collect();
-        for event in events {
-            match event {
-                Event::Show => self.show_window(ctx, true),
-                Event::Toggle => {
-                    self.engine.state().toggle();
-                    self.engine.reconnect();
-                }
-                Event::Quit => {
-                    self.quitting = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+        let event = self.tray.borrow_mut().as_mut().and_then(Tray::update);
+        match event {
+            Some(Event::Quit) => {
+                self.quit.set(true);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-        }
-        let (status, enabled, to_tray) = {
-            let s = self.engine.state();
-            (s.status.clone(), s.enabled, s.settings.close_to_tray)
-        };
-        if let Some(tray) = &mut self.tray {
-            tray.update(&status, enabled);
-            if to_tray && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.show_window(ctx, false);
+            Some(_) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
+            None => {}
         }
+        // The next window gets the same size. Not the same place, that monitor may be gone by then.
+        ctx.input(|i| {
+            let v = i.viewport();
+            if let (Some(inner), Some(false), Some(false)) = (v.inner_rect, v.minimized, v.maximized) {
+                self.size.set(Some(inner.size()));
+            }
+        });
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if self.engine.hidden.load(Relaxed) {
-            return;
-        }
         let engine = self.engine.clone();
         let mut s = engine.state();
         let before = (s.settings.clone(), s.enabled);
@@ -633,6 +620,6 @@ impl eframe::App for Ui {
     fn on_exit(&mut self) {
         let now = self.engine.state().settings.clone();
         self.save(&now);
-        self.engine.reconnect();
+        self.engine.set_window(None);
     }
 }

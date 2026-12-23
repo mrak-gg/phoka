@@ -72,6 +72,54 @@ impl I420 {
         }
     }
 
+    /// Fill the planes from NV12 with a row pitch, as graphics cards return it.
+    pub fn from_nv12(w: usize, h: usize, y: &[u8], uv: &[u8], pitch: usize) -> Self {
+        let mut out = Self { w, h, data: vec![0; w * h * 3 / 2] };
+        let [(oy, ..), (ou, cw, _), (ov, ..)] = out.planes_mut();
+        for (dst, src) in oy.chunks_exact_mut(w).zip(y.chunks(pitch)) {
+            dst.copy_from_slice(&src[..w]);
+        }
+        for ((u, v), src) in ou.chunks_exact_mut(cw).zip(ov.chunks_exact_mut(cw)).zip(uv.chunks(pitch)) {
+            for ((u, v), s) in u.iter_mut().zip(v).zip(src.chunks_exact(2)) {
+                (*u, *v) = (s[0], s[1]);
+            }
+        }
+        out
+    }
+
+    /// Convert what the phone sent to what this program and video apps expect.
+    pub fn to_bt709_limited(&mut self, full_range: bool, bt601: bool) {
+        if !full_range && !bt601 {
+            return;
+        }
+        // 7-bit fixed point in 16 bits, which the compiler turns into SIMD. BT.601 to BT.709 for (Y, Cb, Cr),
+        // derived from the two RGB matrices.
+        let fix = |v: f32| (v * 128.0).round() as i16;
+        let (sy, sc) = if full_range { (219.0 / 255.0, 224.0 / 255.0) } else { (1.0, 1.0) };
+        let (yb, yr, bb, br, rb, rr) = if bt601 { (-0.11555, -0.207938, 1.01864, 0.114618, 0.075049, 1.025327) } else { (0.0, 0.0, 1.0, 0.0, 0.0, 1.0) };
+        // Luma steps are 219/224 of chroma steps when limited, equal when full.
+        let cross = if full_range { sy } else { 219.0 / 224.0 };
+        let (sy, yb, yr) = (fix(sy), fix(yb * cross), fix(yr * cross));
+        let (bb, br, rb, rr) = (fix(bb * sc), fix(br * sc), fix(rb * sc), fix(rr * sc));
+        let base = (16 << 7) + 64 - if full_range { 0 } else { 16 * sy };
+        let w = self.w;
+        let [(yp, ..), (up, cw, _), (vp, ..)] = self.planes_mut();
+        let mut shift = vec![0i16; w];
+        for ((lines, u), v) in yp.chunks_exact_mut(w * 2).zip(up.chunks_exact_mut(cw)).zip(vp.chunks_exact_mut(cw)) {
+            for ((s, u), v) in shift.chunks_exact_mut(2).zip(u).zip(v) {
+                let (b, r) = (*u as i16 - 128, *v as i16 - 128);
+                s.fill(yb * b + yr * r + base);
+                *u = (((bb * b).saturating_add(br * r + 64) >> 7) + 128).clamp(16, 240) as u8;
+                *v = (((rr * r).saturating_add(rb * b + 64) >> 7) + 128).clamp(16, 240) as u8;
+            }
+            for line in lines.chunks_exact_mut(w) {
+                for (p, s) in line.iter_mut().zip(&shift) {
+                    *p = ((*p as i16 * sy).saturating_add(*s) >> 7).clamp(16, 235) as u8;
+                }
+            }
+        }
+    }
+
     /// Nearest-neighbour RGB preview, at most `max_w` wide.
     pub fn to_rgb(&self, max_w: usize) -> (usize, usize, Vec<u8>) {
         let step = self.w.div_ceil(max_w).max(1);
@@ -284,6 +332,32 @@ mod tests {
         src.to_nv12(&mut nv12, 10);
         assert_eq!(nv12[10], src.data[8]);
         assert_eq!(nv12[40..42], [src.data[32], src.data[40]]);
+    }
+
+    #[test]
+    fn colours_survive_conversion() {
+        for (full, bt601) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (kr, kb) = if bt601 { (0.299, 0.114) } else { (0.2126, 0.0722) };
+            for rgb in [[0, 0, 0], [255, 255, 255], [200, 40, 40], [30, 180, 60], [40, 60, 210], [220, 170, 140], [20, 20, 20]] {
+                let [r, g, b] = rgb.map(|c| c as f64);
+                let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+                let (cb, cr) = ((b - y) / 2.0 / (1.0 - kb), (r - y) / 2.0 / (1.0 - kr));
+                let (y, k) = if full { (y, 1.0) } else { (16.0 + y * 219.0 / 255.0, 224.0 / 255.0) };
+                let mut f = I420 { w: 2, h: 2, data: vec![y.round() as u8; 6] };
+                (f.data[4], f.data[5]) = ((128.0 + cb * k).round() as u8, (128.0 + cr * k).round() as u8);
+                f.to_bt709_limited(full, bt601);
+                let got = f.to_rgb(2).2;
+                assert!((0..3).all(|i| got[i].abs_diff(rgb[i]) <= 4), "{full} {bt601} {rgb:?} became {:?}", &got[..3]);
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_from_a_graphics_card() {
+        let src = sample(8, 4);
+        let mut nv12 = vec![0; 12 * 6];
+        src.to_nv12(&mut nv12, 12);
+        assert_eq!(I420::from_nv12(8, 4, &nv12[..48], &nv12[48..], 12), src);
     }
 
     #[test]

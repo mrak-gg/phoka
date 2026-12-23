@@ -94,11 +94,21 @@ pub enum Transport {
     Wifi,
 }
 
+/// What turns the phone's video into pictures.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Decoding {
+    /// The graphics card, unless it fails or adds delay.
+    Auto,
+    Gpu,
+    Cpu,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub camera: CameraSettings,
     pub transport: Transport,
+    pub decoding: Decoding,
     pub wifi_host: String,
     /// Where the phone was last time, for networks that drop broadcasts.
     pub last_address: String,
@@ -125,6 +135,7 @@ impl Default for Settings {
         Self {
             camera: CameraSettings::default(),
             transport: Transport::Auto,
+            decoding: Decoding::Auto,
             wifi_host: String::new(),
             last_address: String::new(),
             wifi_code: String::new(),
