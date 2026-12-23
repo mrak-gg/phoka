@@ -16,7 +16,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_OUTBOUND};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Pipes::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -53,7 +53,10 @@ pub fn register() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let path = dll_path();
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir)?;
-    std::fs::write(&path, DLL).or_else(|e| if path.is_file() { Ok(()) } else { Err(e) })?;
+    // Compared, because a full disk leaves half a file behind. A good one may be loaded, which blocks writing.
+    if !std::fs::read(&path).is_ok_and(|old| old == DLL) {
+        std::fs::write(&path, DLL)?;
+    }
     let key = format!(r"Software\Classes\CLSID\{}", clsid());
     for (key, name, value) in [
         (key.clone(), PCWSTR::null(), "Phoka Camera".to_string()),
@@ -72,10 +75,13 @@ pub fn register() -> std::result::Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Ask for admin rights and register.
+/// Ask for admin rights and register. Blocks until the question is answered.
 pub fn request_register() {
     if let Ok(exe) = std::env::current_exe() {
-        unsafe { ShellExecuteW(None, w!("runas"), &HSTRING::from(exe.as_os_str()), w!("--register"), None, SW_HIDE) };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            ShellExecuteW(None, w!("runas"), &HSTRING::from(exe.as_os_str()), w!("--register"), None, SW_HIDE);
+        }
     }
 }
 

@@ -208,11 +208,19 @@ impl Engine {
             Device::Ready(serial) => serial,
             other => {
                 *launched = None;
+                let (auto, paired) = {
+                    let s = self.state();
+                    (s.settings.transport == Transport::Auto, !s.settings.wifi_code.is_empty())
+                };
                 match other {
                     // Wi-Fi is next and has its own message.
-                    Device::NoAdb | Device::None if self.state().settings.transport == Transport::Auto => {}
+                    Device::NoAdb | Device::None if auto => {}
+                    Device::Unauthorized if auto && paired => {}
                     Device::NoAdb => self.report("USB needs Android's adb tool", Some(Fix::InstallAdb)),
-                    Device::Unauthorized => self.report("Unlock the phone and allow USB debugging", None),
+                    Device::Unauthorized => {
+                        self.report("Unlock the phone and allow USB debugging", None);
+                        return true;
+                    }
                     Device::NeedsApp(serial) => {
                         self.report("The phone needs the Phoka app", Some(Fix::InstallApp(serial)));
                         return true;
@@ -269,10 +277,7 @@ impl Engine {
             match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
                 Err(_) => self.report(WAITING, None),
                 Ok(stream) => match self.session(stream, Some(&code), "Wi-Fi") {
-                    Ok(()) => {
-                        self.state().settings.last_address = addr.ip().to_string();
-                        return;
-                    }
+                    Ok(()) => return,
                     Err(_) => self.report("That code is wrong, or another PC is using the phone", Some(Fix::Pair)),
                 },
             }
@@ -300,6 +305,9 @@ impl Engine {
             }
             if let Some(code) = &phone.code {
                 s.settings.wifi_code = code.clone();
+            }
+            if let (Some(phone), "Wi-Fi") = (address, via) {
+                s.settings.last_address = phone.ip().to_string();
             }
             s.settings.camera.fix(&phone);
             s.status = format!("Connected to {}", phone.name);
@@ -385,7 +393,11 @@ impl Engine {
                 };
                 match message[0] {
                     link::STATUS => {
-                        if let Ok(status) = serde_json::from_slice(&message[1..]) {
+                        if let Ok(status) = serde_json::from_slice::<PhoneStatus>(&message[1..]) {
+                            // The connection outlives a lost camera, and apps would keep getting the last picture.
+                            if status.error.is_some() {
+                                self.publish(blank(), true);
+                            }
                             self.state().phone_status = status;
                         }
                         if !self.hidden.load(Relaxed) {
@@ -727,6 +739,10 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(33));
             }
+            // Another app takes the camera. Repeated like the real phone does, until the PC hangs up.
+            while w.send(link::STATUS, br#"{"error":"Another app is using the camera"}"#).is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         });
         let settings = Settings { transport: Transport::Wifi, wifi_host: "127.0.0.1".into(), wifi_code: "abcd".into(), ..Default::default() };
         let engine = Session(Engine::start(settings, false));
@@ -741,6 +757,12 @@ mod tests {
         assert!(acks.lock().unwrap().is_sorted());
         let last = worst.last().unwrap();
         assert!(worst.len() >= 3 && last.0 > -5.0 && last.0 < 50.0, "delay did not recover: {worst:?}");
+
+        wait(&engine, "the lost camera", 5, |s| s.phone_status.error.is_some());
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(*engine.next_frame(&mut 0).0 == blank(), "the last picture stayed on screen");
+        let s = engine.state();
+        assert_eq!((s.via, s.settings.last_address.as_str()), (Some("Wi-Fi"), "127.0.0.1"));
     }
 
     /// In the tray the phone is let go, and called back as soon as an app opens the camera.

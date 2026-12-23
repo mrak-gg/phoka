@@ -9,14 +9,22 @@ android {
         // 37 would add a runtime permission for LAN sockets.
         targetSdk = 36
         // Keep in step with APK_VERSION in desktop/phoka/src/adb.rs.
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.4.1"
+    }
+    signingConfigs {
+        create("release") {
+            // From ~/.gradle/gradle.properties. Without them only the release build fails.
+            storeFile = providers.gradleProperty("phokaKeystore").orNull?.let(::file)
+            storePassword = providers.gradleProperty("phokaKeystorePassword").orNull
+            keyPassword = storePassword
+            keyAlias = "phoka"
+        }
     }
     buildTypes {
         release {
             isMinifyEnabled = false
-            // shortcut: signed with this machine's debug key, make a real key before distributing the APK.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 }

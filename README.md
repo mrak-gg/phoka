@@ -10,7 +10,7 @@ Use an Android phone (Android 10 or newer) as a webcam on Windows 11 and Linux, 
 ## Windows 11
 
 1. Run `Phoka-Setup-<version>.exe` from the releases page. It is unsigned, so SmartScreen will ask: **More info**, then **Run anyway**. It also installs the virtual camera.
-2. To update, run the newer setup over it.
+2. To update, run the newer setup over it. If the phone still has app version 0.3.0, uninstall it there once: newer ones are signed with another key. Then pair again.
 3. Put the APK from the same release on the phone, open it to install, and start Phoka there. (With USB debugging on, Phoka can also install it by cable.)
 4. With both on the same network Phoka finds the phone. Type the code the phone shows, once.
 5. Pick **Phoka Camera** in your video app. It exists while Phoka is running.
@@ -49,6 +49,8 @@ The header shows the measured delay from camera to PC. If the network stalls, Ph
     (cd android && ./gradlew :app:assembleRelease)   # first: the desktop app embeds the APK (dist/phoka.apk is a copy)
     ./build-windows.sh                               # dist/phoka.exe, dist/phoka-check.exe, dist/Phoka-Setup-<version>.exe
     (cd desktop && cargo build --release)            # target/release/phoka
+
+The release APK needs a signing key: `phokaKeystore` (path, key alias `phoka`) and `phokaKeystorePassword` in `~/.gradle/gradle.properties`. Keep a backup of both. Without the same key, phones refuse the update.
 
 Install `nasm` first (`sudo pacman -S nasm`): without it video decoding is much slower. If you built without it, run `cargo clean -p openh264-sys2 --release` and build again. When changing the Android app, raise `versionCode` in `android/app/build.gradle.kts` and `APK_VERSION` in `desktop/phoka/src/adb.rs` together.
 

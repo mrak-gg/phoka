@@ -173,6 +173,19 @@ pub mod tests {
         }
     }
 
+    /// The same bytes as in the phone's LinkTest.kt, so the two sides cannot drift apart.
+    #[test]
+    fn encrypts_like_the_phone() {
+        let salt: Vec<u8> = (0..32).collect();
+        let mut sealer = Sealer::new(b"0123456789AB", "c2s", &salt);
+        let sealed = [b"first", b"again"].map(|text| {
+            let mut data = text.to_vec();
+            sealer.seal(&mut data);
+            data.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        });
+        assert_eq!(sealed, ["d8690ed46556179e12fd6f4122effa5d5e6874aedf", "370e53a95a5e687543b79910d619daf15feb7e137f"]);
+    }
+
     #[test]
     fn codes_are_forgiving() {
         assert_eq!(normalise_code(" ab0o-1lI2 "), "AB001112");

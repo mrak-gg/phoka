@@ -175,8 +175,11 @@ impl Ui {
             Err(e) => {
                 ui.colored_label(WARN, e);
                 #[cfg(windows)]
-                if e.contains("not installed") && ui.button("Install virtual camera (asks for admin once)").clicked() {
-                    sink::request_register();
+                if e.contains("not installed") && ui.add_enabled(!running, egui::Button::new("Install virtual camera (asks for admin once)")).clicked() {
+                    self.run_task(ui.ctx(), || {
+                        sink::request_register();
+                        Ok(())
+                    });
                 }
                 #[cfg(not(windows))]
                 if e.contains("No virtual camera") {
@@ -317,6 +320,14 @@ fn section(ui: &mut egui::Ui, title: &str, open: bool, add: impl FnOnce(&mut egu
     egui::CollapsingHeader::new(RichText::new(title).strong()).default_open(open).show(ui, add);
 }
 
+/// Typed centimetres to the 1/metres the camera wants.
+fn parse_distance(text: &str) -> Option<f64> {
+    match text.trim().trim_end_matches("cm").trim_end() {
+        "far" => Some(0.0),
+        cm => cm.parse().ok().filter(|v| *v > 0.0).map(|v: f64| 100.0 / v),
+    }
+}
+
 fn camera_controls(ui: &mut egui::Ui, s: &mut State) {
     let Some(phone) = &s.phone else { return };
     let c = &mut s.settings.camera;
@@ -430,7 +441,7 @@ fn camera_controls(ui: &mut egui::Ui, s: &mut State) {
             }
             if !c.auto_focus {
                 let text = |v: f64, _: std::ops::RangeInclusive<usize>| if v < 0.05 { "far".into() } else { format!("{:.0} cm", 100.0 / v) };
-                row(ui, "Distance", |ui| ui.add(egui::Slider::new(&mut c.focus, 0.0..=cam.min_focus).custom_formatter(text)));
+                row(ui, "Distance", |ui| ui.add(egui::Slider::new(&mut c.focus, 0.0..=cam.min_focus).custom_formatter(text).custom_parser(parse_distance)));
             }
         }
         if c.meter_point.is_none() {
@@ -621,5 +632,14 @@ impl eframe::App for Ui {
         let now = self.engine.state().settings.clone();
         self.save(&now);
         self.engine.set_window(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn typed_distances() {
+        let typed = ["50", " 50 cm", "far", "0", "x"].map(super::parse_distance);
+        assert_eq!(typed, [Some(2.0), Some(2.0), Some(0.0), None, None]);
     }
 }

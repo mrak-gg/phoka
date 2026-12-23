@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 
 const APK: &[u8] = include_bytes!("../../../android/app/build/outputs/apk/release/app-release.apk");
 /// Keep in step with versionCode in android/app/build.gradle.kts.
-const APK_VERSION: u32 = 3;
+const APK_VERSION: u32 = 4;
 
 pub enum Device {
     /// adb itself is missing.
@@ -112,6 +112,15 @@ pub fn install_adb() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn versions_match() {
+        let gradle = include_str!("../../../android/app/build.gradle.kts");
+        assert!(gradle.contains(&format!("versionCode = {}\n", super::APK_VERSION)));
+        let (rc, version) = (include_str!("../phoka.rc"), env!("CARGO_PKG_VERSION"));
+        assert!(rc.contains(&format!("\"FileVersion\", \"{version}\"")));
+        assert!(rc.contains(&format!("FILEVERSION {},0\n", version.replace('.', ","))));
+    }
+
     #[test]
     fn parses_device_list() {
         let list = "* daemon started successfully\nList of devices attached\nABC123\tdevice\n192.168.1.5:5555\tdevice\nXYZ\tunauthorized\n";

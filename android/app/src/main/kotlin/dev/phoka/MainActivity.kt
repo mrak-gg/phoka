@@ -2,6 +2,7 @@ package dev.phoka
 
 import android.Manifest
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -23,6 +24,7 @@ class MainActivity : Activity() {
     private lateinit var state: TextView
     private lateinit var network: TextView
     private lateinit var toggle: Button
+    private lateinit var code: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -35,11 +37,11 @@ class MainActivity : Activity() {
         state = text(24f)
         network = text(16f, Color.LTGRAY)
         toggle = Button(this)
-        val code = text(24f).apply {
+        code = text(24f).apply {
             typeface = Typeface.MONOSPACE
-            text = pairingCode(context).chunked(4).joinToString("-")
             setTextIsSelectable(true)
         }
+        showCode(false)
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
@@ -66,7 +68,18 @@ class MainActivity : Activity() {
         super.onStop()
     }
 
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<String>, results: IntArray) {
+    /** This screen shows above the lock screen, where the code must stay hidden. */
+    private fun showCode(focused: Boolean) {
+        val visible = focused && !getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        code.text = if (visible) pairingCode(this).chunked(4).joinToString("-") else "Unlock and tap to see"
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) = showCode(hasFocus)
+
+    // A fingerprint can unlock without the focus changing.
+    override fun onUserInteraction() = showCode(hasWindowFocus())
+
+    override fun onRequestPermissionsResult(request: Int, permissions: Array<String>, results: IntArray) {
         if (granted()) start() else render(null)
     }
 
