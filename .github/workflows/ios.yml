@@ -1,9 +1,16 @@
-# Builds the unsigned iPhone app. Download it from the run's page, under Artifacts.
+# Builds the unsigned iPhone app. Every published release gets the IPA added to it.
+# Other builds are on the run's page, under Artifacts.
 name: iOS
 on:
   push:
+    branches: ["**"]
     paths: ["ios/**", ".github/workflows/ios.yml"]
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release to add the IPA to, such as v0.4.2. Empty only builds.
 permissions:
   contents: read
 jobs:
@@ -25,3 +32,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: ios/test.sh
+  release:
+    if: github.event_name == 'release' || inputs.tag
+    needs: [ipa, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Phoka-ipa
+      - run: |
+          version=${TAG#v}
+          grep -qF "MARKETING_VERSION = $version;" ios/Phoka.xcodeproj/project.pbxproj || {
+            echo "::error::MARKETING_VERSION in ios/Phoka.xcodeproj is not $version"
+            exit 1
+          }
+          mv Phoka.ipa "Phoka-$version.ipa"
+          gh release upload "$TAG" "Phoka-$version.ipa" --clobber
