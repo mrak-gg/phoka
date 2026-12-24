@@ -33,7 +33,7 @@ The PC side is the same as for Android, with these differences:
 - If the PC does not find the phone, type the address the phone shows under **Connection**.
 - iOS has no controls for noise reduction, sharpening, flicker or effects, and does not tell the temperature, so the PC shows 0 °C.
 
-`ios/build-ipa.sh` makes an unsigned `dist/Phoka.ipa` (needs a Mac with Xcode 16 or newer). Install it with a sideloading tool such as AltStore or Sideloadly, which signs it with your Apple ID. Or open `ios/Phoka.xcodeproj`, pick your team under **Signing & Capabilities** and press Run. With a free Apple ID the app has to be installed again every 7 days.
+Each release has an unsigned `Phoka-<version>.ipa`, which GitHub Actions builds and adds when the release is published. Raise `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `ios/Phoka.xcodeproj` first. `ios/build-ipa.sh` makes the same file as `dist/Phoka.ipa` (needs a Mac with Xcode 16 or newer). Install it with a sideloading tool such as AltStore or Sideloadly, which signs it with your Apple ID. Or open `ios/Phoka.xcodeproj`, pick your team under **Signing & Capabilities** and press Run. With a free Apple ID the app has to be installed again every 7 days.
 
 ## Arch
 
