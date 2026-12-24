@@ -1,0 +1,27 @@
+# Builds the unsigned iPhone app. Download it from the run's page, under Artifacts.
+name: iOS
+on:
+  push:
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -version
+      - run: ios/build-ipa.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Phoka-ipa
+          path: dist/Phoka.ipa
+          if-no-files-found: error
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: ios/test.sh

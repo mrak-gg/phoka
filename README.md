@@ -1,8 +1,9 @@
 # Phoka
 
-Use an Android phone (Android 10 or newer) as a webcam on Windows 11 and Linux, controlled entirely from the PC.
+Use an Android phone (Android 10 or newer) or an iPhone (iOS 16 or newer) as a webcam on Windows 11 and Linux, controlled entirely from the PC.
 
 - `android/`: Kotlin app. Camera2 into the hardware H.264 encoder, no dependencies.
+- `ios/`: Swift app. AVFoundation into the hardware H.264 encoder, no dependencies.
 - `desktop/phoka`: the Rust app (egui). Connects, decodes, adjusts and feeds the virtual camera.
 - `desktop/vcam`: the Windows camera, a Media Foundation source DLL embedded in `phoka.exe`.
 - `desktop/frame`: pixel code shared by the two.
@@ -22,6 +23,17 @@ If Phoka stops with an error, the details are in `%APPDATA%\phoka\crash.txt`.
 If the picture does not arrive, run `"C:\Program Files\Phoka\phoka-check.exe"` in a terminal while Phoka is open. It reads the camera like a video app would and prints what it gets.
 
 To uninstall, use Windows' **Installed apps**.
+
+## iPhone
+
+The PC side is the same as for Android, with these differences:
+
+- Wi-Fi only. Allow **Camera** and **Local Network** when asked, then type the code on the PC.
+- Phoka must stay open on the phone. iOS turns the camera off when the phone locks or another app is in front, so Phoka keeps the screen on, and dark while streaming.
+- If the PC does not find the phone, type the address the phone shows under **Connection**.
+- iOS has no controls for noise reduction, sharpening, flicker or effects, and does not tell the temperature, so the PC shows 0 °C.
+
+`ios/build-ipa.sh` makes an unsigned `dist/Phoka.ipa` (needs a Mac with Xcode 16 or newer). Install it with a sideloading tool such as AltStore or Sideloadly, which signs it with your Apple ID. Or open `ios/Phoka.xcodeproj`, pick your team under **Signing & Capabilities** and press Run. With a free Apple ID the app has to be installed again every 7 days.
 
 ## Arch
 
@@ -56,6 +68,7 @@ Install `nasm` first (`sudo pacman -S nasm`): without it video decoding is much 
 
 ## Test
 
+    ios/test.sh   # iPhone app's protocol, pacing and encoder, on any Mac
     cd desktop
     cargo test --release                                            # no hardware needed
     cargo test --release -- --ignored --nocapture --test-threads=1  # real phone on USB and Wi-Fi
