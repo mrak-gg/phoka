@@ -2,6 +2,7 @@
 Unicode true
 !include MUI2.nsh
 !include LogicLib.nsh
+!include FileFunc.nsh
 !include x64.nsh
 !include WinVer.nsh
 
@@ -79,6 +80,13 @@ Section
   WriteRegStr HKLM "${UNINSTALL}" QuietUninstallString '"$INSTDIR\uninstall.exe" /S'
   WriteRegDWORD HKLM "${UNINSTALL}" NoModify 1
   WriteRegDWORD HKLM "${UNINSTALL}" NoRepair 1
+  ; Passed by update.rs. A silent install has no last page to start Phoka from.
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/relaunch" $1
+  ${IfNot} ${Errors}
+    Call Launch
+  ${EndIf}
 SectionEnd
 
 Section Uninstall

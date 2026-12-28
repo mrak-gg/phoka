@@ -16,11 +16,9 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_OUTBOUND};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Pipes::*;
 use windows::Win32::System::Registry::*;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{GUID, HSTRING, PCWSTR, Result, w};
 
 const DLL: &[u8] = include_bytes!("../../target/win/x86_64-pc-windows-gnu/release/phoka_vcam.dll");
@@ -76,13 +74,8 @@ pub fn register() -> std::result::Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Ask for admin rights and register. Blocks until the question is answered.
-pub fn request_register() {
-    if let Ok(exe) = std::env::current_exe() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            ShellExecuteW(None, w!("runas"), &HSTRING::from(exe.as_os_str()), w!("--register"), None, SW_HIDE);
-        }
-    }
+pub fn request_register() -> std::result::Result<(), String> {
+    crate::windows_app::run_as_admin(&std::env::current_exe().map_err(|e| e.to_string())?, "--register")
 }
 
 pub struct Sink {

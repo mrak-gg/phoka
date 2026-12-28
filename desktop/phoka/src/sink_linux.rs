@@ -27,7 +27,7 @@ pub struct Sink {
 struct Device {
     file: File,
     size: (usize, usize),
-    /// Input size the format was last negotiated for.
+    /// Frame size it was opened for.
     asked: (usize, usize),
 }
 
@@ -39,6 +39,9 @@ impl Sink {
     /// Send one frame. Returns the text shown in the UI.
     pub fn run_once(&mut self) -> Result<String, String> {
         let (frame, fill) = self.engine.next_frame(&mut self.seq);
+        // The driver refuses another size once something was written, so a new size needs a new start.
+        // shortcut: while an app watches the old size stays until the next change, retry when it stops if that looks blurry.
+        self.device.take_if(|d| d.asked != (frame.w, frame.h));
         let device = match &mut self.device {
             Some(d) => d,
             None => {
@@ -100,9 +103,6 @@ impl Device {
     }
 
     fn write(&mut self, frame: &I420, fill: bool) -> io::Result<()> {
-        if self.asked != (frame.w, frame.h) {
-            self.negotiate(frame)?;
-        }
         if self.size == (frame.w, frame.h) {
             self.file.write_all(&frame.data)
         } else {

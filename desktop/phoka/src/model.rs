@@ -191,7 +191,10 @@ impl Settings {
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600); // holds the pairing code
-        std::io::Write::write_all(&mut options.open(&tmp)?, &serde_json::to_vec_pretty(self)?)?;
+        let mut file = options.open(&tmp)?;
+        std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(self)?)?;
+        file.sync_all()?; // or a power cut could keep the rename but lose the content
+        drop(file);
         std::fs::rename(tmp, path)
     }
 }

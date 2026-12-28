@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const APK: &[u8] = include_bytes!("../../../android/app/build/outputs/apk/release/app-release.apk");
 /// Keep in step with versionCode in android/app/build.gradle.kts.
@@ -13,12 +14,12 @@ pub enum Device {
     None,
     /// Plugged in, but the debugging prompt has not been accepted.
     Unauthorized,
-    /// Phone app missing or a different version.
+    /// Phone app missing or too old.
     NeedsApp(String),
     Ready(String),
 }
 
-fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new(program);
     #[cfg(windows)]
@@ -43,8 +44,23 @@ fn find() -> Option<PathBuf> {
 }
 
 fn adb(args: &[&str]) -> Result<String, String> {
-    let path = find().ok_or("adb not found")?;
-    let out = command(path).args(args).output().map_err(|e| e.to_string())?;
+    run(command(find().ok_or("adb not found")?).args(args), Duration::from_secs(10))
+}
+
+/// adb can hang on a bad cable or a frozen phone, and nothing else connects while we wait for it.
+fn run(command: &mut Command, limit: Duration) -> Result<String, String> {
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    // The output is a few lines, so it fits in the pipe until it is read below.
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("adb does not answer".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if out.status.success() {
         Ok(text)
@@ -59,8 +75,14 @@ fn parse_devices(list: &str) -> Vec<(&str, &str)> {
         .skip_while(|l| !l.starts_with("List of devices"))
         .skip(1)
         .filter_map(|l| l.split_once('\t').map(|(a, b)| (a, b.trim())))
-        .filter(|(serial, _)| !serial.contains(':') && !serial.starts_with("emulator-"))
+        .filter(|(serial, _)| !serial.contains(':') && !serial.contains("._tcp") && !serial.starts_with("emulator-"))
         .collect()
+}
+
+/// A newer app is fine: the handshake has its own version for changes that matter.
+fn recent_enough(dumpsys: &str) -> bool {
+    let version = dumpsys.trim().strip_prefix("versionCode=").and_then(|v| v.split_whitespace().next()?.parse::<u32>().ok());
+    version.is_some_and(|v| v >= APK_VERSION)
 }
 
 pub fn detect() -> Device {
@@ -70,9 +92,9 @@ pub fn detect() -> Device {
     let Ok(list) = adb(&["devices"]) else { return Device::None };
     let devices = parse_devices(&list);
     if let Some((serial, _)) = devices.iter().find(|(_, state)| *state == "device") {
-        let version = adb(&["-s", serial, "shell", "dumpsys package dev.phoka | grep -m1 versionCode="]).unwrap_or_default();
-        let current = version.trim().starts_with(&format!("versionCode={APK_VERSION} "));
-        return if current { Device::Ready(serial.to_string()) } else { Device::NeedsApp(serial.to_string()) };
+        // "|| true", so that a missing app is not mistaken for adb failing.
+        let Ok(version) = adb(&["-s", serial, "shell", "dumpsys package dev.phoka | grep -m1 versionCode= || true"]) else { return Device::None };
+        return if recent_enough(&version) { Device::Ready(serial.to_string()) } else { Device::NeedsApp(serial.to_string()) };
     }
     if devices.iter().any(|(_, state)| *state == "unauthorized") { Device::Unauthorized } else { Device::None }
 }
@@ -81,7 +103,7 @@ pub fn install_app(serial: &str) -> Result<(), String> {
     let path = std::env::temp_dir().join(format!("phoka-{}.apk", std::process::id()));
     std::fs::write(&path, APK).map_err(|e| e.to_string())?;
     // -g grants the camera permission, so the phone needs no tapping at all.
-    let result = adb(&["-s", serial, "install", "-r", "-g", &path.to_string_lossy()]);
+    let result = find().ok_or("adb not found".into()).and_then(|adb| run(command(adb).args(["-s", serial, "install", "-r", "-g"]).arg(&path), Duration::from_secs(180)));
     let _ = std::fs::remove_file(&path);
     result.map(drop)
 }
@@ -125,7 +147,22 @@ mod tests {
 
     #[test]
     fn parses_device_list() {
-        let list = "* daemon started successfully\nList of devices attached\nABC123\tdevice\n192.168.1.5:5555\tdevice\nXYZ\tunauthorized\n";
+        let list = "* daemon started successfully\nList of devices attached\nABC123\tdevice\n192.168.1.5:5555\tdevice\nadb-ABC123-x1y2z3._adb-tls-connect._tcp\tdevice\nXYZ\tunauthorized\n";
         assert_eq!(super::parse_devices(list), [("ABC123", "device"), ("XYZ", "unauthorized")]);
+    }
+
+    #[test]
+    fn accepts_this_app_version_and_newer() {
+        let ok = |v: u32| super::recent_enough(&format!("    versionCode={v} minSdk=29 targetSdk=36\n"));
+        assert_eq!([ok(super::APK_VERSION - 1), ok(super::APK_VERSION), ok(super::APK_VERSION + 1)], [false, true, true]);
+        assert!(!super::recent_enough(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gives_up_on_a_hanging_program() {
+        use std::time::Duration;
+        assert!(super::run(super::command("sleep").arg("60"), Duration::from_millis(100)).is_err());
+        assert_eq!(super::run(super::command("echo").arg("hi"), Duration::from_secs(5)), Ok("hi".into()));
     }
 }

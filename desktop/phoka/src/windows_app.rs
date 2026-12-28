@@ -7,11 +7,13 @@ use std::sync::mpsc::{Receiver, channel};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, LPARAM, WPARAM};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, INFINITE, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, DispatchMessageW, GetMessageW, MB_ICONERROR, MESSAGEBOX_STYLE, MSG, MessageBoxW, PostThreadMessageW, TranslateMessage, WM_NULL,
+    ASFW_ANY, AllowSetForegroundWindow, DispatchMessageW, GetMessageW, MB_ICONERROR, MESSAGEBOX_STYLE, MSG, MessageBoxW, PostThreadMessageW, SW_HIDE, TranslateMessage, WM_NULL,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -197,6 +199,16 @@ pub fn set_start_with_windows(on: bool) -> Result<(), String> {
         unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Phoka")) }
     };
     result.ok().map_err(|e| format!("Could not change start with Windows: {}", e.message()))
+}
+
+/// Blocks until the admin question is answered, not until the program ends.
+pub fn run_as_admin(program: &std::path::Path, args: &str) -> Result<(), String> {
+    let result = unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        ShellExecuteW(None, w!("runas"), &HSTRING::from(program.as_os_str()), &HSTRING::from(args), None, SW_HIDE)
+    };
+    // Its documentation: above 32 means it worked.
+    if result.0 as usize > 32 { Ok(()) } else { Err("Windows did not get permission to install it".into()) }
 }
 
 pub fn error_box(text: &str) {

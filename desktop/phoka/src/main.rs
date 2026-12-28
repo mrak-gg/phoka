@@ -9,6 +9,7 @@ mod model;
 #[cfg_attr(unix, path = "sink_linux.rs")]
 mod sink;
 mod ui;
+mod update;
 #[cfg(windows)]
 mod wifi_windows;
 #[cfg(windows)]
@@ -50,6 +51,8 @@ fn main() -> eframe::Result {
     #[cfg(not(windows))]
     {
         let engine = Engine::start(Settings::load(), false);
+        let e = engine.clone();
+        std::thread::spawn(move || update::watch(&e));
         let result = eframe::run_native("Phoka", options(), Box::new(|cc| Ok(Box::new(ui::Ui::new(cc, engine.clone())))));
         engine.reconnect();
         result
@@ -81,6 +84,8 @@ fn run_with_tray() -> eframe::Result {
     let hidden = std::env::args().any(|a| a == HIDDEN);
     let engine = Engine::start(Settings::load(), hidden);
     let tray = Rc::new(RefCell::new(Tray::new(engine.clone(), only).ok()));
+    let e = engine.clone();
+    std::thread::spawn(move || update::watch(&e));
     let mut size = None;
     let mut open = !hidden;
     let result = loop {
