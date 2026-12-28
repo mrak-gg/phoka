@@ -192,16 +192,25 @@ impl Ui {
         if let Some(e) = &self.save_error {
             ui.colored_label(WARN, e);
         }
+        if let Some(update) = &s.update {
+            ui.horizontal(|ui| {
+                ui.colored_label(ACCENT, format!("Phoka {} is available.", update.version));
+                #[cfg(windows)]
+                if ui.add_enabled(!running, egui::Button::new("Update")).on_hover_text("Asks for admin, then restarts Phoka. The camera stops for a moment.").clicked() {
+                    let update = update.clone();
+                    self.run_task(ui.ctx(), move || crate::update::install(&update));
+                }
+                #[cfg(not(windows))]
+                ui.hyperlink_to("Open the download page", crate::update::PAGE);
+            });
+        }
         match &s.sink {
             Ok(name) => drop(ui.weak(format!("Virtual camera: {name}"))),
             Err(e) => {
                 ui.colored_label(WARN, e);
                 #[cfg(windows)]
                 if e.contains("not installed") && ui.add_enabled(!running, egui::Button::new("Install virtual camera (asks for admin once)")).clicked() {
-                    self.run_task(ui.ctx(), || {
-                        sink::request_register();
-                        Ok(())
-                    });
+                    self.run_task(ui.ctx(), sink::request_register);
                 }
                 #[cfg(not(windows))]
                 if e.contains("No virtual camera") {
@@ -217,18 +226,22 @@ impl Ui {
         }
     }
 
+    /// Converted here, not while decoding, so a hidden window costs nothing. Takes milliseconds, and the
+    /// decoder needs the state too, so call it without holding that.
+    fn load_preview(&mut self, ctx: &egui::Context) {
+        let new = self.engine.state().preview.take();
+        let Some(p) = new else { return };
+        let (w, h, rgb) = p.frame.to_rgb(PREVIEW_WIDTH);
+        let image = egui::ColorImage::from_rgb([w, h], &rgb);
+        self.source = p.source;
+        match &mut self.texture {
+            Some(t) => t.set(image, egui::TextureOptions::LINEAR),
+            None => self.texture = Some(ctx.load_texture("preview", image, egui::TextureOptions::LINEAR)),
+        }
+    }
+
     /// True if a pairing code was entered.
     fn preview(&mut self, ui: &mut egui::Ui, s: &mut State) -> bool {
-        if let Some(p) = s.preview.take() {
-            // Converted here, not while decoding, so a hidden window costs nothing.
-            let (w, h, rgb) = p.frame.to_rgb(PREVIEW_WIDTH);
-            let image = egui::ColorImage::from_rgb([w, h], &rgb);
-            self.source = p.source;
-            match &mut self.texture {
-                Some(t) => t.set(image, egui::TextureOptions::LINEAR),
-                None => self.texture = Some(ui.ctx().load_texture("preview", image, egui::TextureOptions::LINEAR)),
-            }
-        }
         if s.via.is_none() || !s.settings.preview {
             self.texture = None;
         }
@@ -595,6 +608,7 @@ impl eframe::App for Ui {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.load_preview(ui.ctx());
         let engine = self.engine.clone();
         let mut s = engine.state();
         let before = (s.settings.clone(), s.enabled);

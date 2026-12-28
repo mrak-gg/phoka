@@ -11,7 +11,7 @@ Use an Android phone (Android 10 or newer) or an iPhone (iOS 16 or newer) as a w
 ## Windows 11
 
 1. Run `Phoka-Setup-<version>.exe` from the releases page. It is unsigned, so SmartScreen will ask: **More info**, then **Run anyway**. It also installs the virtual camera.
-2. To update, run the newer setup over it. If the phone still has app version 0.3.0, uninstall it there once: newer ones are signed with another key. Then pair again.
+2. Phoka looks for new releases on GitHub when it starts and once a day. Press **Update** when it shows one. This replaces the PC app only: the phone app is updated from the same release, or by Phoka over USB. Version 0.4.2 and older cannot do this yet, so run the newer setup over them once. If the phone still has app version 0.3.0, uninstall it there once: newer ones are signed with another key. Then pair again.
 3. Put the APK from the same release on the phone, open it to install, and start Phoka there. (With USB debugging on, Phoka can also install it by cable.)
 4. With both on the same network Phoka finds the phone. Type the code the phone shows, once.
 5. Pick **Phoka Camera** in your video app. It exists while Phoka is running.
@@ -64,10 +64,13 @@ The header shows the measured delay from camera to PC. If the network stalls, Ph
 
 The release APK needs a signing key: `phokaKeystore` (path, key alias `phoka`) and `phokaKeystorePassword` in `~/.gradle/gradle.properties`. Keep a backup of both. Without the same key, phones refuse the update.
 
-Install `nasm` first (`sudo pacman -S nasm`): without it video decoding is much slower. If you built without it, run `cargo clean -p openh264-sys2 --release` and build again. When changing the Android app, raise `versionCode` in `android/app/build.gradle.kts` and `APK_VERSION` in `desktop/phoka/src/adb.rs` together.
+The updater needs `Phoka-Setup-<version>.exe` attached to a GitHub release tagged `v<version>`. Attach it before publishing.
+
+Install `nasm` first (`sudo pacman -S nasm`): without it video decoding is much slower. If you built without it, run `cargo clean -p openh264-sys2 -p phoka --release` and build again. When changing the Android app, raise `versionCode` in `android/app/build.gradle.kts` and `APK_VERSION` in `desktop/phoka/src/adb.rs` together.
 
 ## Test
 
+    (cd android && ./gradlew :app:testDebugUnitTest)
     ios/test.sh   # iPhone app's protocol, pacing and encoder, on any Mac
     cd desktop
     cargo test --release                                            # no hardware needed

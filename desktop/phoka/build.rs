@@ -2,7 +2,7 @@ fn main() {
     println!("cargo::rerun-if-env-changed=PATH");
     // openh264 silently falls back to code that is several times slower.
     if std::process::Command::new("nasm").arg("-v").output().is_err() {
-        println!("cargo::warning=nasm is missing, so video decoding will be slow. Install it, run `cargo clean -p openh264-sys2`, build again.");
+        println!("cargo::warning=nasm is missing, so video decoding will be slow. Install it, run `cargo clean -p openh264-sys2 -p phoka --release`, build again.");
     }
     // Building happens on Linux for both, so ask for the target.
     if std::env::var("CARGO_CFG_UNIX").is_ok() {

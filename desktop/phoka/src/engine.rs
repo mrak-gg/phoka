@@ -17,6 +17,7 @@ const BUSY: &str = "The phone is connected to another PC";
 
 /// A setup step the UI offers as a button.
 const WAITING: &str = "Waiting for Phoka to start on your phone";
+const PHONE_BUSY: &str = "The phone is still busy, trying again";
 const IDLE: &str = "Ready. The phone's camera starts when an app needs it";
 /// Long enough that an app checking or switching cameras does not restart the phone's.
 const IDLE_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
@@ -46,6 +47,8 @@ pub struct State {
     pub decoder: Option<(&'static str, Option<String>)>,
     pub sink: Result<String, String>,
     pub preview: Option<Preview>,
+    /// A newer version of Phoka.
+    pub update: Option<crate::update::Update>,
     socket: Option<Writer>,
 }
 
@@ -86,7 +89,7 @@ impl State {
 impl Engine {
     pub fn start(settings: Settings, hidden: bool) -> Arc<Self> {
         let engine = Arc::new(Self {
-            output: Mutex::new(Output { seq: 0, frame: Arc::new(blank()), fill: true }),
+            output: Mutex::new(Output { seq: 0, frame: Arc::new(I420::black(1920, 1080)), fill: true }),
             state: Mutex::new(State {
                 settings,
                 enabled: true,
@@ -101,6 +104,7 @@ impl Engine {
                 decoder: None,
                 sink: Err("Starting".into()),
                 preview: None,
+                update: None,
                 socket: None,
             }),
             changed: Condvar::new(),
@@ -180,7 +184,9 @@ impl Engine {
 
     fn connect_loop(&self) {
         let mut launched = None;
+        let mut wifi = Wifi::default();
         loop {
+            let began = Instant::now();
             let (enabled, transport) = {
                 let s = self.state();
                 (s.enabled, s.settings.transport)
@@ -190,14 +196,19 @@ impl Engine {
             } else if enabled {
                 let usb = transport != Transport::Wifi && self.try_usb(&mut launched);
                 if !usb && transport != Transport::Usb {
-                    self.try_wifi();
+                    self.try_wifi(&mut wifi);
                 }
             } else {
                 launched = None;
             }
             // Wakes early when something changes. Nothing to look for while resting, so then only that counts.
             let s = self.state();
-            let rest = if s.enabled && self.wanted() { Duration::from_millis(1500) } else { Duration::from_secs(60) };
+            // Measured from the start of the attempt, so a lost connection is picked up at once.
+            let rest = if s.enabled && self.wanted() {
+                Duration::from_millis(1500).saturating_sub(began.elapsed()).max(Duration::from_millis(200))
+            } else {
+                Duration::from_secs(60)
+            };
             drop(self.changed.wait_timeout(s, rest));
         }
     }
@@ -252,13 +263,14 @@ impl Engine {
         true
     }
 
-    fn try_wifi(&self) {
+    fn try_wifi(&self, wifi: &mut Wifi) {
         let (host, last, code) = {
             let s = self.state();
             (s.settings.wifi_host.trim().to_string(), s.settings.last_address.parse::<IpAddr>().ok(), link::normalise_code(&s.settings.wifi_code))
         };
         let targets: Vec<SocketAddr> = if host.is_empty() {
-            let found = discover();
+            // After a refusal look at all phones, it may be another one this code is for.
+            let found = discover(last.filter(|_| wifi.refused == 0));
             if let (true, Some((_, name))) = (code.is_empty(), found.first()) {
                 return self.report(format!("Found {name}"), Some(Fix::Pair));
             }
@@ -273,14 +285,24 @@ impl Engine {
         if code.is_empty() {
             return self.report("Pair your phone", Some(Fix::Pair));
         }
+        let mut refused = false;
         for addr in targets {
-            match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
-                Err(_) => self.report(WAITING, None),
-                Ok(stream) => match self.session(stream, Some(&code), "Wi-Fi") {
-                    Ok(()) => return,
-                    Err(_) => self.report("That code is wrong, or another PC is using the phone", Some(Fix::Pair)),
-                },
+            let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else { continue };
+            if self.session(stream, Some(&code), "Wi-Fi").is_ok() {
+                *wifi = Wifi { worked: code, refused: 0 };
+                return;
             }
+            refused = true;
+        }
+        if !refused {
+            return self.report(WAITING, None);
+        }
+        wifi.refused += 1;
+        // The phone needs 5 s to notice that a connection is dead, and refuses new ones until then.
+        if wifi.worked == code && wifi.refused < 5 {
+            self.report(PHONE_BUSY, None);
+        } else {
+            self.report("That code is wrong, or another PC is using the phone", Some(Fix::Pair));
         }
     }
 
@@ -332,7 +354,7 @@ impl Engine {
             self.notify();
         });
         // Never leave a frozen face on screen.
-        self.publish(blank(), true);
+        self.clear();
         self.repaint();
         Ok(())
     }
@@ -396,7 +418,7 @@ impl Engine {
                         if let Ok(status) = serde_json::from_slice::<PhoneStatus>(&message[1..]) {
                             // The connection outlives a lost camera, and apps would keep getting the last picture.
                             if status.error.is_some() {
-                                self.publish(blank(), true);
+                                self.clear();
                             }
                             self.state().phone_status = status;
                         }
@@ -505,6 +527,15 @@ impl Engine {
         frame
     }
 
+    /// Black instead of the last picture. Keeps the size, because changing it interrupts the camera on Linux.
+    fn clear(&self) {
+        let (w, h) = {
+            let o = self.output.lock().unwrap();
+            (o.frame.w, o.frame.h)
+        };
+        self.publish(I420::black(w, h), true);
+    }
+
     /// Next frame after `seq`, or the same one again after 200 ms so camera apps never starve.
     pub fn next_frame(&self, seq: &mut u64) -> (Arc<I420>, bool) {
         let guard = self.output.lock().unwrap();
@@ -527,9 +558,13 @@ impl Engine {
     }
 }
 
-/// Shown while there is no video. Small, because every app scales it anyway.
-fn blank() -> I420 {
-    I420::black(640, 360)
+/// What Wi-Fi attempts teach the next one.
+#[derive(Default)]
+struct Wifi {
+    /// The last code that connected.
+    worked: String,
+    /// Refusals in a row.
+    refused: u32,
 }
 
 fn number(bytes: &[u8]) -> u64 {
@@ -587,8 +622,8 @@ fn ask_everyone(from: &[IpAddr]) -> Vec<UdpSocket> {
     sockets
 }
 
-/// Address and name of phones that answer within 600 ms.
-fn discover() -> Vec<(SocketAddr, String)> {
+/// Address and name of phones that answer within 600 ms, or sooner once `expected` does.
+fn discover(expected: Option<IpAddr>) -> Vec<(SocketAddr, String)> {
     /// Who answered last time, for networks where only `ask_everyone` finds them.
     static KNOWN: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
     let mut known = KNOWN.lock().unwrap();
@@ -611,7 +646,7 @@ fn discover() -> Vec<(SocketAddr, String)> {
             socket.set_broadcast(true).ok()?;
             socket.set_nonblocking(true).ok()?;
             socket.send_to(b"PHOKA?", ("255.255.255.255", PORT)).ok()?;
-            for phone in &*known {
+            for phone in known.iter().copied().chain(expected.map(|ip| (ip, PORT).into())) {
                 let _ = socket.send_to(b"PHOKA?", phone);
             }
             Some(socket)
@@ -621,7 +656,7 @@ fn discover() -> Vec<(SocketAddr, String)> {
     let mut buf = [0; 128];
     let start = Instant::now();
     let mut asked_all = false;
-    while start.elapsed() < Duration::from_millis(600) {
+    while start.elapsed() < Duration::from_millis(600) && !found.iter().any(|(a, _)| Some(a.ip()) == expected) {
         std::thread::sleep(Duration::from_millis(20));
         if found.is_empty() && !asked_all && start.elapsed() > Duration::from_millis(200) {
             asked_all = true;
@@ -760,9 +795,37 @@ mod tests {
 
         wait(&engine, "the lost camera", 5, |s| s.phone_status.error.is_some());
         std::thread::sleep(Duration::from_millis(500));
-        assert!(*engine.next_frame(&mut 0).0 == blank(), "the last picture stayed on screen");
+        assert!(*engine.next_frame(&mut 0).0 == I420::black(640, 360), "the last picture stayed on screen");
         let s = engine.state();
         assert_eq!((s.via, s.settings.last_address.as_str()), (Some("Wi-Fi"), "127.0.0.1"));
+    }
+
+    /// The phone may hold on to a dead connection for a while. That must not look like a wrong code.
+    #[test]
+    fn reconnects_quickly_and_does_not_blame_a_code_that_worked() {
+        let listener = std::net::TcpListener::bind(("127.0.0.2", PORT)).unwrap();
+        let (tell, dropped) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut r, w) = link::tests::accept(&listener, "ABCD");
+            r.read().unwrap();
+            w.send(link::JSON, br#"{"name":"sim","cameras":[]}"#).unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+            w.close();
+            let lost = Instant::now();
+            for stream in listener.incoming() {
+                drop(stream);
+                let _ = tell.send(lost.elapsed());
+            }
+        });
+        let settings = Settings { transport: Transport::Wifi, wifi_host: "127.0.0.2".into(), wifi_code: "abcd".into(), ..Default::default() };
+        let engine = Session(Engine::start(settings, false));
+        let again = dropped.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(again < Duration::from_secs(1), "took {again:?} to reconnect");
+        wait(&engine, "busy", 2, |s| {
+            assert!(s.fix.is_none());
+            s.status == PHONE_BUSY
+        });
+        wait(&engine, "asking for the code in the end", 15, |s| s.fix == Some(Fix::Pair));
     }
 
     /// In the tray the phone is let go, and called back as soon as an app opens the camera.
